@@ -2129,6 +2129,156 @@ class TensorVariable(VariableTracker):
     def method___index__(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return self.nb_index_impl(tx)
 
+    @staticmethod
+    def _is_scalar_int_tensor_var(value: "VariableTracker") -> bool:
+        if type(value) is not TensorVariable:
+            return False
+        return value.ndim == 0 and value.dtype in (
+            torch.int8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+            torch.uint16,
+            torch.uint32,
+            torch.uint64,
+        )
+
+    def _plan_scalar_tensor_getitem(
+        self, key: "VariableTracker"
+    ) -> "list[tuple[str, Any]] | None":
+        from .lazy import LazyVariableTracker
+        from .lists import SliceVariable, TupleVariable
+
+        if self._is_scalar_int_tensor_var(key):
+            if self.ndim == 0:
+                return None
+            return [("index", key)]
+        if not isinstance(key, TupleVariable):
+            return None
+        items = [
+            it.realize() if isinstance(it, LazyVariableTracker) else it
+            for it in key.items
+        ]
+        if not any(self._is_scalar_int_tensor_var(it) for it in items):
+            return None
+
+        plan: list[tuple[str, Any]] = []
+        ellipsis_pos = None
+        for it in items:
+            if isinstance(it, ConstantVariable) and it.value is Ellipsis:
+                if ellipsis_pos is not None:
+                    return None
+                ellipsis_pos = len(plan)
+                continue
+            if isinstance(it, SliceVariable):
+                slice_items = tuple(
+                    x.realize() if isinstance(x, LazyVariableTracker) else x
+                    for x in it.items
+                )
+                if all(
+                    isinstance(x, ConstantVariable) and x.value is None
+                    for x in slice_items
+                ):
+                    plan.append(("slice", None))
+                elif all(
+                    (
+                        isinstance(x, ConstantVariable)
+                        and (x.value is None or type(x.value) is int)
+                    )
+                    or (isinstance(x, SymNodeVariable) and x.python_type() is int)
+                    for x in slice_items
+                ):
+                    plan.append(("aten_slice", slice_items))
+                else:
+                    return None
+            elif self._is_scalar_int_tensor_var(it):
+                plan.append(("index", it))
+            elif isinstance(it, ConstantVariable) and type(it.value) is int:
+                plan.append(("index", it))
+            elif isinstance(it, SymNodeVariable) and it.python_type() is int:
+                plan.append(("index", it))
+            elif isinstance(it, ConstantVariable) and it.value is None:
+                plan.append(("newaxis", None))
+            else:
+                return None
+
+        consumes_dim = sum(1 for kind, _ in plan if kind != "newaxis")
+        if self.ndim is not None and consumes_dim > self.ndim:
+            return None
+        if ellipsis_pos is not None:
+            if self.ndim is None:
+                return None
+            plan[ellipsis_pos:ellipsis_pos] = [("slice", None)] * (
+                self.ndim - consumes_dim
+            )
+        return plan
+
+    def _apply_scalar_tensor_getitem_plan(
+        self, tx: "InstructionTranslatorBase", plan: "list[tuple[str, Any]]"
+    ) -> "VariableTracker":
+        from .builder import wrap_fx_proxy
+
+        cur: "VariableTracker" = self
+        dim = 0
+        for kind, arg in plan:
+            if kind == "slice":
+                dim += 1
+            elif kind == "newaxis":
+                proxy = tx.output.create_proxy(
+                    "call_function",
+                    torch.unsqueeze,
+                    *proxy_args_kwargs([cur, VariableTracker.build(tx, dim)], {}),
+                )
+                cur = wrap_fx_proxy(tx, proxy)
+                dim += 1
+            elif kind == "aten_slice":
+                start, stop, step = arg
+                if isinstance(step, ConstantVariable) and step.value is None:
+                    step = VariableTracker.build(tx, 1)
+                proxy = tx.output.create_proxy(
+                    "call_function",
+                    torch.ops.aten.slice.Tensor,
+                    *proxy_args_kwargs(
+                        [
+                            cur,
+                            VariableTracker.build(tx, dim),
+                            start,
+                            stop,
+                            step,
+                        ],
+                        {},
+                    ),
+                )
+                cur = wrap_fx_proxy(tx, proxy)
+                dim += 1
+            else:
+                idx = arg
+                if self._is_scalar_int_tensor_var(idx):
+                    idx = idx.nb_index_impl(tx)
+                proxy = tx.output.create_proxy(
+                    "call_function",
+                    torch.select,
+                    *proxy_args_kwargs([cur, VariableTracker.build(tx, dim), idx], {}),
+                )
+                cur = wrap_fx_proxy(tx, proxy)
+        return cur
+
+    def _rewrite_scalar_tensor_getitem(
+        self, tx: "InstructionTranslatorBase", key: "VariableTracker"
+    ) -> "VariableTracker | None":
+        from .lazy import LazyVariableTracker
+
+        if not tx.one_graph and not config.capture_scalar_outputs:
+            return None
+        if type(self) is not TensorVariable:
+            return None
+        if isinstance(key, LazyVariableTracker):
+            key = key.realize()
+        plan = self._plan_scalar_tensor_getitem(key)
+        if plan is None:
+            return None
+        return self._apply_scalar_tensor_getitem_plan(tx, plan)
+
     def method___getitem__(
         self,
         tx: "InstructionTranslatorBase",
@@ -2136,6 +2286,11 @@ class TensorVariable(VariableTracker):
         **kwargs: VariableTracker,
     ) -> VariableTracker:
         from .builder import wrap_fx_proxy
+
+        if len(args) == 1 and not kwargs:
+            rewritten = self._rewrite_scalar_tensor_getitem(tx, args[0])
+            if rewritten is not None:
+                return rewritten
 
         if isinstance(args[0], SymNodeVariable):
             # Standard indexing will force specialization due to
