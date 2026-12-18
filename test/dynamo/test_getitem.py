@@ -1415,6 +1415,245 @@ class GetItemTests(torch._dynamo.test_case.TestCase):
         )
 
 
+class ScalarTensorIndexTests(torch._dynamo.test_case.TestCase):
+    def test_index_with_zero_dim_int_tensor(self):
+        buf = torch.arange(32, dtype=torch.float32).view(4, 8)
+        x = torch.randn(1, 8)
+
+        def fn(x, c):
+            return x + buf[c]
+
+        for dtype in (torch.int8, torch.int16, torch.int32, torch.int64):
+            cm = torch.compile(fn, fullgraph=True)
+            for value in (1, -2):
+                c = torch.tensor(value, dtype=dtype)
+                self.assertEqual(cm(x, c), fn(x, c))
+
+        scalar_fn = torch.compile(lambda b, k: b[k], fullgraph=True)
+        for value in (1, 2):
+            for dtype in (torch.uint16, torch.uint32, torch.uint64):
+                c = torch.tensor(value, dtype=dtype)
+                self.assertEqual(scalar_fn(buf, c), buf[c])
+
+        def dunder_fn(b, k):
+            return b.__getitem__(k)
+
+        c = torch.tensor(1, dtype=torch.int64)
+        self.assertEqual(
+            torch.compile(dunder_fn, fullgraph=True)(buf, c), dunder_fn(buf, c)
+        )
+
+    def test_index_with_zero_dim_int_tensor_advanced_indexing(self):
+        buf = torch.arange(32, dtype=torch.float32).view(4, 8)
+        x = torch.randn(1, 8)
+        ids = torch.tensor([0, 2, 3], dtype=torch.int64)
+
+        def vec_fn(x, ids):
+            return x + buf[ids].sum(0, keepdim=True)
+
+        self.assertEqual(
+            torch.compile(vec_fn, fullgraph=True)(x, ids), vec_fn(x, ids)
+        )
+
+    def test_index_with_zero_dim_int_tensor_mixed(self):
+        buf = torch.arange(64, dtype=torch.float32).view(2, 4, 8)
+        c = torch.tensor(1, dtype=torch.int32)
+        c2 = torch.tensor(2, dtype=torch.int64)
+
+        def mixed_fn(b, c):
+            return b[:, c, :]
+
+        def partial_slice_fn(b, c):
+            return b[:, 1:, c]
+
+        def two_scalar_fn(b, c, c2):
+            return b[:, c, c2]
+
+        def none_fn(b, c):
+            return b[None, :, c, :]
+
+        def ellipsis_fn(b, c):
+            return b[..., c, :]
+
+        for fn in (mixed_fn, partial_slice_fn, none_fn, ellipsis_fn):
+            self.assertEqual(torch.compile(fn, fullgraph=True)(buf, c), fn(buf, c))
+        self.assertEqual(
+            torch.compile(two_scalar_fn, fullgraph=True)(buf, c, c2),
+            two_scalar_fn(buf, c, c2),
+        )
+
+        def dunder_fn(b, c):
+            return b.__getitem__((slice(None), c, slice(None)))
+
+        self.assertEqual(
+            torch.compile(dunder_fn, fullgraph=True)(buf, c), dunder_fn(buf, c)
+        )
+
+    def test_index_with_zero_dim_int_tensor_multiple_ellipsis(self):
+        # Multiple ellipses are left on the original indexing path.
+        buf = torch.arange(64, dtype=torch.float32).view(2, 4, 8)
+        c = torch.tensor(1, dtype=torch.int64)
+        cases = (
+            (lambda b, c: b[..., ..., c], True),
+            (lambda b, c: b[..., ..., c, :], False),
+            (lambda b, c: b[1, ..., ..., c], True),
+            (lambda b, c: b[..., c, ...], False),
+            (lambda b, c: b[..., c, :, ...], False),
+            (lambda b, c: b[..., :, ..., c], True),
+        )
+        for fn, expect_error in cases:
+            if expect_error:
+                with self.assertRaises(IndexError):
+                    torch.compile(fn, fullgraph=True)(buf, c)
+            else:
+                self.assertEqual(
+                    torch.compile(fn, fullgraph=True)(buf, c), fn(buf, c)
+                )
+
+    def test_index_with_zero_dim_int_tensor_export(self):
+        buf = torch.arange(32, dtype=torch.float32).view(4, 8)
+        x = torch.randn(1, 8)
+        c = torch.tensor(1, dtype=torch.int64)
+
+        class Mod(torch.nn.Module):
+            def forward(self, x, c):
+                return x + buf[c]
+
+        for strict in (True, False):
+            ep = torch.export.export(Mod(), (x, c), strict=strict)
+            self.assertEqual(ep.module()(x, c), Mod()(x, c))
+
+        # Original #202809 shape: 1-element 1-D operand indexed by a scalar tensor.
+        operand = torch.randn(1)
+        index = torch.tensor(0, dtype=torch.int64)
+
+        class ScalarMod(torch.nn.Module):
+            def forward(self, operand, index):
+                return operand[index]
+
+        for strict in (True, False):
+            ep = torch.export.export(ScalarMod(), (operand, index), strict=strict)
+            out = ep.module()(operand, index)
+            self.assertEqual(out, ScalarMod()(operand, index))
+            self.assertEqual(out.shape, ())
+
+    def test_index_with_zero_dim_int_tensor_errors(self):
+        buf = torch.arange(32, dtype=torch.float32).view(4, 8)
+        buf1d = buf[0]
+        c = torch.tensor(1, dtype=torch.int64)
+        too_many = (
+            (lambda b, c: b[:, c, :], buf),
+            (lambda b, c: b[:, :, c], buf),
+            (lambda b, c: b[c, :], buf1d),
+        )
+        for fn, b in too_many:
+            with self.assertRaises(IndexError):
+                fn(b, c)
+            with self.assertRaises(IndexError):
+                torch.compile(fn, fullgraph=True)(b, c)
+
+        scalar = torch.tensor(3.0)
+        with self.assertRaisesRegex(
+            IndexError, "too many indices for tensor of dimension 0"
+        ):
+            scalar[c]
+        with self.assertRaisesRegex(
+            IndexError, "too many indices for tensor of dimension 0"
+        ):
+            torch.compile(lambda b, k: b[k], fullgraph=True)(scalar, c)
+
+        x = torch.randn(1, 8)
+        with self.assertRaisesRegex(
+            IndexError, "tensors used as indices must be long, int, byte or bool"
+        ):
+            torch.compile(lambda x, k: x + buf[k], fullgraph=True)(
+                x, torch.tensor(1.0)
+            )
+
+        # Out-of-bounds checks below cover int64 only. Other supported integer
+        # dtypes still hit a pre-existing missing bounds check in compiled
+        # select paths; see the expectedFailure test that follows.
+        cm = torch.compile(lambda x, c: x + buf[c], fullgraph=True)
+        self.assertEqual(cm(x, c), x + buf[c])
+        with self.assertRaises(IndexError):
+            cm(x, torch.tensor(4, dtype=torch.int64))
+        with self.assertRaises(IndexError):
+            cm(x, torch.tensor(-5, dtype=torch.int64))
+
+        buf3 = torch.arange(64, dtype=torch.float32).view(2, 4, 8)
+        x3 = torch.randn(2, 8)
+        cm3 = torch.compile(lambda x, c: x + buf3[:, c, :], fullgraph=True)
+        self.assertEqual(cm3(x3, c), x3 + buf3[:, c, :])
+        with self.assertRaises(IndexError):
+            cm3(x3, torch.tensor(4, dtype=torch.int64))
+
+    def _check_scalar_tensor_oob_non_int64(self, dtype):
+        buf = torch.arange(32, dtype=torch.float32).view(4, 8)
+        x = torch.randn(1, 8)
+        torch._dynamo.reset()
+        cm = torch.compile(lambda x, c: x + buf[c], fullgraph=True)
+        self.assertEqual(cm(x, torch.tensor(1, dtype=dtype)), x + buf[1])
+        with self.assertRaises(IndexError):
+            cm(x, torch.tensor(4, dtype=dtype))
+
+    @unittest.expectedFailure
+    def test_index_with_zero_dim_int_tensor_out_of_bounds_int8(self):
+        self._check_scalar_tensor_oob_non_int64(torch.int8)
+
+    @unittest.expectedFailure
+    def test_index_with_zero_dim_int_tensor_out_of_bounds_int16(self):
+        self._check_scalar_tensor_oob_non_int64(torch.int16)
+
+    @unittest.expectedFailure
+    def test_index_with_zero_dim_int_tensor_out_of_bounds_int32(self):
+        self._check_scalar_tensor_oob_non_int64(torch.int32)
+
+    @unittest.expectedFailure
+    def test_index_with_zero_dim_int_tensor_out_of_bounds_uint16(self):
+        self._check_scalar_tensor_oob_non_int64(torch.uint16)
+
+    @unittest.expectedFailure
+    def test_index_with_zero_dim_int_tensor_out_of_bounds_uint32(self):
+        self._check_scalar_tensor_oob_non_int64(torch.uint32)
+
+    @unittest.expectedFailure
+    def test_index_with_zero_dim_int_tensor_out_of_bounds_uint64(self):
+        self._check_scalar_tensor_oob_non_int64(torch.uint64)
+
+    def test_index_with_zero_dim_int_tensor_grad(self):
+        buf = torch.randn(4, 8, requires_grad=True)
+        c = torch.tensor(2, dtype=torch.int32)
+
+        def fn(b, c):
+            return b[c].sum()
+
+        expected_buf = buf.detach().clone().requires_grad_(True)
+        expected = fn(expected_buf, c)
+        expected.backward()
+
+        actual_buf = buf.detach().clone().requires_grad_(True)
+        actual = torch.compile(fn, fullgraph=True)(actual_buf, c)
+        actual.backward()
+
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual_buf.grad, expected_buf.grad)
+
+    def test_index_with_zero_dim_int_tensor_view(self):
+        buf = torch.randn(4, 8)
+        c = torch.tensor(1, dtype=torch.int64)
+
+        def fn(b, c):
+            b[c].add_(10)
+            return b
+
+        expected_buf = buf.clone()
+        expected = fn(expected_buf, c)
+        actual_buf = buf.clone()
+        actual = torch.compile(fn, fullgraph=True)(actual_buf, c)
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual_buf, expected_buf)
+
+
 class SetDelItemTests(torch._dynamo.test_case.TestCase):
     """Tests for call_setitem / call_delitem: operator.setitem / operator.delitem
     dispatch (also the STORE_SUBSCR / DELETE_SUBSCR bytecode paths)."""
