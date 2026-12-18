@@ -1478,6 +1478,37 @@ class WhileLoopTests(TestCase):
 
     @requires_gpu
     @parametrize("device", ["cpu", GPU_TYPE])
+    @parametrize("index_kind", ["single", "mixed", "partial_slice"])
+    @torch._dynamo.config.patch("capture_scalar_outputs", True)
+    def test_while_loop_scalar_tensor_index(self, device, index_kind):
+        table = torch.arange(32, dtype=torch.float32, device=device).view(4, 8)
+        x = torch.randn(
+            {"single": 8, "mixed": 4, "partial_slice": 3}[index_kind], device=device
+        )
+
+        def fn(x):
+            c0 = torch.zeros((), dtype=torch.int64, device=x.device)
+
+            def cond_fn(c, x):
+                return c < 4
+
+            def body_fn(c, x):
+                if index_kind == "single":
+                    y = table[c]
+                elif index_kind == "mixed":
+                    y = table[:, c]
+                else:
+                    y = table[1:, c]
+                return c + 1, x + y
+
+            return torch.while_loop(cond_fn, body_fn, (c0, x))[1]
+
+        expected = fn(x)
+        actual = torch.compile(fn, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+
+    @requires_gpu
+    @parametrize("device", ["cpu", GPU_TYPE])
     @parametrize("dynamic", [False, True])
     @parametrize("autograd", [False, True])
     @torch._dynamo.config.patch("capture_scalar_outputs", True)

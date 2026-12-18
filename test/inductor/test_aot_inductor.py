@@ -4222,6 +4222,37 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             dynamic_shapes=dynamic_shapes,
         )
 
+    @common_utils.parametrize("index_kind", ["single", "mixed", "partial_slice"])
+    def test_while_loop_scalar_tensor_index(self, index_kind):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("table", torch.arange(32.0).view(4, 8))
+
+            def forward(self, x):
+                c0 = torch.zeros((), dtype=torch.int64, device=x.device)
+
+                def cond_fn(c, x):
+                    return c < 4
+
+                def body_fn(c, x):
+                    if index_kind == "single":
+                        y = self.table[c]
+                    elif index_kind == "mixed":
+                        y = self.table[:, c]
+                    else:
+                        y = self.table[1:, c]
+                    return c + 1, x + y
+
+                c, x = torch.while_loop(cond_fn, body_fn, (c0, x))
+                return x
+
+        x = torch.randn(
+            {"single": 8, "mixed": 4, "partial_slice": 3}[index_kind],
+            device=self.device,
+        )
+        self.check_model(Model().to(self.device), (x,))
+
     def test_while_loop_simple(self):
         inputs = (
             torch.randn((10, 20), device=self.device),
