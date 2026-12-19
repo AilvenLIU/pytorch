@@ -425,7 +425,9 @@ def respecialize_current_device_nodes(graph: torch.fx.Graph) -> None:
         graph.erase_node(node)
 
 
-def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
+def post_grad_passes(
+    gm: torch.fx.GraphModule, is_inference: bool, is_subgraph: bool = False
+):
     """
     Passes that run on after grad.  This is called once on the forwards
     graph and once on the backwards graph.
@@ -583,7 +585,7 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
         )
 
     GraphTransformObserver(gm, "move_constructors_to_cuda").apply_graph_pass(
-        move_constructors_to_gpu
+        functools.partial(move_constructors_to_gpu, is_subgraph=is_subgraph)
     )
 
     fake_tensor_updater.incremental_update()
@@ -3719,7 +3721,7 @@ class ConstructorMoverPass:
         return OrderedSet(constructors) - all_cannot_move_to_gpu
 
 
-def move_constructors_to_gpu(graph: fx.Graph) -> None:
+def move_constructors_to_gpu(graph: fx.Graph, is_subgraph: bool = False) -> None:
     """
     Moves intermediary tensors which are constructed on the cpu to gpu when safe
     """
@@ -3727,10 +3729,13 @@ def move_constructors_to_gpu(graph: fx.Graph) -> None:
     # cudagraph does not support cpu tensors. In this pass, we update the graph
     # by explicitly moving cpu scalar tensors to gpu when profitable, relying on
     # graph partition to split off this data copy, and cudagraphifying
-    # the remaining gpu ops.
+    # the remaining gpu ops. A subgraph's placeholders and outputs have devices
+    # fixed by its enclosing higher-order op (e.g. while_loop body outputs stay
+    # on the carried inputs' device), so only move internal constructors there.
     allow_inputs_outputs = bool(
         torch._inductor.config.triton.cudagraphs
         and torch._inductor.config.graph_partition
+        and not is_subgraph
     )
     ConstructorMoverPass(
         get_gpu_type(),

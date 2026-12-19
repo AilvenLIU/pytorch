@@ -1459,6 +1459,46 @@ class WhileLoopTests(TestCase):
         self.assertEqual(actual, expected)
 
     @requires_gpu
+    @parametrize("dynamic_trip", [False, True])
+    def test_while_loop_autograd_reduce_overhead_subgraph(self, dynamic_trip):
+        from torch._dynamo.utils import counters
+
+        dev = GPU_TYPE
+        torch.manual_seed(0)
+
+        def f(x, w, n):
+            i0 = torch.zeros((), device=dev, dtype=torch.int64)
+
+            def cond(i, v):
+                return i < n
+
+            def body(i, v):
+                return i + 1, torch.tanh(v @ w) * 0.5 + v * 0.25
+
+            return torch._higher_order_ops.while_loop(cond, body, (i0, x))[1].sum()
+
+        x = torch.randn(16, 16, device=dev, requires_grad=True)
+        w = torch.randn(16, 16, device=dev, requires_grad=True)
+        n = torch.full((), 4, device=dev, dtype=torch.int64) if dynamic_trip else 4
+        x_ref = x.detach().clone().requires_grad_()
+        w_ref = w.detach().clone().requires_grad_()
+        ref = f(x_ref, w_ref, n)
+        ref_grads = torch.autograd.grad(ref, (x_ref, w_ref))
+
+        counters.clear()
+        torch._dynamo.reset()
+        compiled = torch.compile(f, fullgraph=True, mode="reduce-overhead")
+        out = compiled(x, w, n)
+        grads = torch.autograd.grad(out, (x, w))
+        self.assertEqual(out, ref)
+        for actual, expected in zip(grads, ref_grads):
+            self.assertEqual(actual, expected)
+        ctr = counters["inductor"]
+        self.assertEqual(len(counters["graph_break"]), 0)
+        self.assertGreaterEqual(ctr.get("cudagraph_partitions", 0), 2)
+        self.assertEqual(ctr.get("cudagraph_skips", 0), 0)
+
+    @requires_gpu
     @parametrize("device", ["cpu", GPU_TYPE])
     @parametrize("dynamic", [False, True])
     @parametrize("autograd", [False, True])
