@@ -939,8 +939,11 @@ class WhileLoopAutogradOp(torch.autograd.Function):
                 _,
             ) = pytree.tree_unflatten(flat_args, spec)
             reversed_idx = fw_carries[0].size(0) - idx - 1
+            # Tensor index instead of .item() avoids a scalar output during
+            # tracing. The result is a copy, which is fine: the selected
+            # carries are only read by bw_body_fn.
             selected_fw_carries = [
-                ckp.select(0, reversed_idx.item()) for ckp in fw_carries
+                torch.ops.aten.index.Tensor(ckp, [reversed_idx]) for ckp in fw_carries
             ]
             cur_grad_carries, cur_grad_additional_inputs = split_into_chunks(
                 bw_body_fn(*selected_fw_carries, *additional_inputs, *grad_carries),
