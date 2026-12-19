@@ -7826,6 +7826,28 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(eager_out, compiled_out)
 
         @torch._inductor.config.patch("graph_partition", True)
+        def test_graph_partition_unique_multi_output(self, device):
+            def f(x):
+                values, inverse, counts = torch.unique(
+                    x, return_inverse=True, return_counts=True
+                )
+                return values.float() * 2.0, inverse, counts
+
+            x = torch.tensor([3, 1, 2, 1, 3], device=device)
+            expected = f(x)
+            counters.clear()
+            compiled_f = torch.compile(f, fullgraph=True, mode="reduce-overhead")
+            for _ in range(2):
+                torch.compiler.cudagraph_mark_step_begin()
+                actual = compiled_f(x)
+                for a, e in zip(actual, expected):
+                    self.assertEqual(a, e)
+            self.assertGreaterEqual(
+                counters["inductor"].get("cudagraph_partitions", 0), 2
+            )
+            self.assertEqual(counters["inductor"].get("cudagraph_skips", 0), 0)
+
+        @torch._inductor.config.patch("graph_partition", True)
         def test_graph_partition_symint(self, device):
             def f(x, y):
                 x1 = x + 1

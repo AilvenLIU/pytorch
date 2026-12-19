@@ -1892,6 +1892,76 @@ class WhileLoopTests(TestCase):
         torch.testing.assert_close(gr[0], refg[0], atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(gr[1], refg[1], atol=1e-4, rtol=1e-4)
 
+    @requires_gpu
+    @parametrize("dynamic_trip", [False, True])
+    def test_while_loop_reduce_overhead_partitioning(self, dynamic_trip):
+        from torch._dynamo.utils import counters
+
+        dev = GPU_TYPE
+        torch.manual_seed(0)
+        w = torch.randn(16, 16, device=dev)
+        bias = torch.randn(16, device=dev)
+
+        def f(x, n, w, bias):
+            y = x @ w
+
+            def cond(i, v):
+                return i < n
+
+            def body(i, v):
+                return i + 1, v + bias
+
+            i0 = torch.zeros((), device=dev, dtype=torch.int64)
+            _, y = torch._higher_order_ops.while_loop(cond, body, (i0, y))
+            return y * 2.0 + 1.0
+
+        x = torch.randn(4, 16, device=dev)
+        n = torch.full((), 3, device=dev, dtype=torch.int64) if dynamic_trip else 3
+        ref = f(x, n, w, bias).clone()
+        counters.clear()
+        torch._dynamo.reset()
+        cf = torch.compile(f, fullgraph=True, mode="reduce-overhead")
+        for _ in range(3):
+            torch.compiler.cudagraph_mark_step_begin()
+            self.assertEqual(cf(x, n, w, bias), ref)
+        ctr = counters["inductor"]
+        self.assertGreaterEqual(ctr.get("cudagraph_partitions", 0), 2)
+        self.assertEqual(ctr.get("cudagraph_skips", 0), 0)
+
+    @requires_gpu
+    def test_while_loop_reduce_overhead_pre_loop_partition(self):
+        from torch._dynamo.utils import counters
+
+        dev = GPU_TYPE
+        torch.manual_seed(0)
+        w = torch.randn(16, 16, device=dev)
+        bias = torch.randn(16, device=dev)
+
+        def f(x, w, bias):
+            y = x @ w
+
+            def cond(i, v):
+                return i < 3
+
+            def body(i, v):
+                return i + 1, v + bias
+
+            i0 = torch.zeros((), device=dev, dtype=torch.int64)
+            _, y = torch._higher_order_ops.while_loop(cond, body, (i0, y))
+            return y
+
+        x = torch.randn(4, 16, device=dev)
+        ref = f(x, w, bias).clone()
+        counters.clear()
+        torch._dynamo.reset()
+        cf = torch.compile(f, fullgraph=True, mode="reduce-overhead")
+        for _ in range(3):
+            torch.compiler.cudagraph_mark_step_begin()
+            self.assertEqual(cf(x, w, bias), ref)
+        ctr = counters["inductor"]
+        self.assertGreaterEqual(ctr.get("cudagraph_partitions", 0), 2)
+        self.assertEqual(ctr.get("cudagraph_skips", 0), 0)
+
 
 class AssociativeScanTests(TestCase):
     @requires_gpu

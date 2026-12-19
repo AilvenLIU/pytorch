@@ -13088,6 +13088,18 @@ class Scheduler:
         if node.node is None:
             raise AssertionError("expected node.node to be set")
 
+        # MultiOutput children unpack the producer's MultiOutputLayout container,
+        # so they must stay in the same partition as the producer and inherit its
+        # partition reason (the container is not a tensor and cannot cross a
+        # partition boundary).
+        if isinstance(ir_node, ir.MultiOutput):
+            parent_buf = self.name_to_buf.get(ir_node.inputs[0].get_name())
+            parent_node = parent_buf.defining_op if parent_buf is not None else None
+            if parent_node is not None:
+                reason = self.should_partition(parent_node)
+                if reason:
+                    return reason
+
         if not node.is_gpu():
             return f"{node.get_device()} ops"
 
@@ -13384,6 +13396,34 @@ class Scheduler:
                 if name in name_to_node
             ]
             partition_input_names.update(extra_input_names)
+
+            # MultiOutputLayout containers (e.g. a while_loop's stacked output
+            # list) are not tensors, so a cudagraph partition cannot take one as
+            # an argument. MultiOutput nodes stay with their producer and
+            # non-cudagraph partitions still pass containers; any container name
+            # left here is expected to be an ordering dep (e.g. unbacked symbol
+            # fake deps).
+            if not skip_cudagraph:
+                container_names = OrderedSet(
+                    name
+                    for name in partition_input_names
+                    if name in name_to_node
+                    and isinstance(
+                        getattr(name_to_node[name], "layout", None),
+                        ir.MultiOutputLayout,
+                    )
+                )
+                for node in partition:
+                    for subnode in node.get_nodes():
+                        ir_node = subnode.node
+                        if isinstance(ir_node, ir.MultiOutput):
+                            container = ir_node.inputs[0].get_name()
+                            if container in container_names:
+                                raise AssertionError(
+                                    "MultiOutput node must be partitioned with its parent: "
+                                    f"{subnode.get_name()} reads {container}"
+                                )
+                partition_input_names -= container_names
 
             input_nodes = {
                 name: name_to_node[name]
