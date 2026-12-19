@@ -3068,6 +3068,28 @@ class CppWrapperCpu(PythonWrapperCodegen):
 
         return output_names
 
+    def _codegen_while_loop_zero_trip_clone(
+        self, executed_name: str, carried_output_names: list[str]
+    ) -> None:
+        # If the condition is false on entry, carried outputs still alias the
+        # carried inputs. The memory planner assumes loop outputs have their own
+        # storage, so materialize a copy before later kernels can reuse the
+        # carried inputs' buffers. The Python wrapper does the same on zero trip.
+        if not carried_output_names:
+            return
+        self.writeline(f"if (!{executed_name}) {{")
+        for idx, out_name in enumerate(carried_output_names):
+            clone_handle = f"{out_name}_clone_handle_{idx}"
+            clone_name = f"{out_name}_clone_{idx}"
+            self.writeline(f"AtenTensorHandle {clone_handle};")
+            self.writeline(
+                "AOTI_TORCH_ERROR_CODE_CHECK("
+                f"aoti_torch_clone_preserve_strides({out_name}, &{clone_handle}));"
+            )
+            self.writeline(f"RAIIAtenTensorHandle {clone_name}({clone_handle});")
+            self.writeline(f"{out_name} = std::move({clone_name});")
+        self.writeline("}")
+
     def codegen_invoke_subgraph(self, invoke_subgraph):
         """Emit ABI-compatible C++ for an invoke_subgraph (nested compile region).
 
@@ -3257,6 +3279,8 @@ class CppWrapperCpu(PythonWrapperCodegen):
         body_outer_outputs = body_outer_inputs[: len(outer_carried_inputs)]
 
         def codegen_original_while_loop() -> None:
+            executed_name = f"{name}_executed"
+            self.writeline(f"bool {executed_name} = false;")
             self.writeline("while (1) {")
             with self._preserve_device_guard_state():
                 self.writeline(EnterSubgraphLine(self, while_loop.cond_subgraph.graph))
@@ -3270,6 +3294,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
                     cond_result = f"{cond_result_name}_scalar"
                     self.codegen_tensor_item(torch.bool, cond_result_name, cond_result)
                 self.writeline(f"if (!{cond_result}) break;")
+                self.writeline(f"{executed_name} = true;")
 
                 self.writeline(ExitSubgraphLine(self))
                 self.writeline(EnterSubgraphLine(self, while_loop.body_subgraph.graph))
@@ -3278,6 +3303,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
                 )
                 self.writeline(ExitSubgraphLine(self))
                 self.writeline("}")
+            self._codegen_while_loop_zero_trip_clone(executed_name, carried_output_names)
 
         if not V.graph.is_dual_wrapper_mode:
             return codegen_original_while_loop()

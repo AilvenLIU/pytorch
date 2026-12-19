@@ -4239,6 +4239,53 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             dynamic_shapes=dynamic_shapes,
         )
 
+    def test_while_loop_zero_trip_output_alias(self):
+        # A zero-trip while_loop leaves its carried output aliasing the carried
+        # input. Later kernels must not reuse the input's storage while the
+        # loop output is still live.
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.randn(512, dtype=torch.bfloat16))
+                self.proj = torch.nn.Parameter(
+                    torch.randn(512, 512, dtype=torch.bfloat16) * 0.02
+                )
+
+            def forward(self, x, n):
+                c = x.to(torch.bfloat16) * 1.1 + 0.05
+                z = torch.zeros((), dtype=torch.int64, device=x.device)
+
+                def cond(cnt, y):
+                    return cnt < torch.clamp(n - 1, min=0)
+
+                def body(cnt, y):
+                    return cnt + 1, torch.tanh(y * 0.5 + 0.1)
+
+                _, y = torch.while_loop(cond, body, (z, c))
+                normed = torch.nn.functional.rms_norm(y, (512,), self.w)
+                return normed @ self.proj + y
+
+        torch.manual_seed(0)
+        model = Model().to(self.device)
+        x = torch.randn(1, 8, 512, device=self.device, dtype=torch.bfloat16)
+        n4 = torch.tensor(4, dtype=torch.int64, device=self.device)
+        with config.patch(
+            {
+                "aot_inductor.allow_stack_allocation": self.allow_stack_allocation,
+                "aot_inductor.use_minimal_arrayref_interface": self.use_minimal_arrayref_interface,
+            }
+        ):
+            package_path = torch._inductor.aoti_compile_and_package(
+                torch.export.export(model, (x, n4), strict=False)
+            )
+        compiled = AOTIRunnerUtil.load_package(package_path)
+        for T in (1, 2, 4):
+            n = torch.tensor(T, dtype=torch.int64, device=self.device)
+            with torch.no_grad():
+                expected = model(x, n)
+                actual = compiled(x, n)
+            self.assertEqual(actual, expected, atol=0.1, rtol=0.02)
+
     @common_utils.parametrize("view_kind", ["repeat", "dtype", "slice"])
     @common_utils.parametrize("iterations", [0, 1, 3])
     def test_while_loop_captured_view_handle_lifetime(self, view_kind, iterations):

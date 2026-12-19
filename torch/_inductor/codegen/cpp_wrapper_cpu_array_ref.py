@@ -1078,6 +1078,8 @@ class CppWrapperCpuArrayRef(CppWrapperCpu):
         body_outer_inputs = list(cond_outer_inputs)
         body_outer_outputs = body_outer_inputs[: len(outer_carried_inputs)]
 
+        executed_name = f"{name}_executed"
+        self.writeline(f"bool {executed_name} = false;")
         self.writeline("while (1) {")
         self.writeline(EnterSubgraphLine(self, while_loop.cond_subgraph.graph))
         self.codegen_subgraph(
@@ -1090,6 +1092,7 @@ class CppWrapperCpuArrayRef(CppWrapperCpu):
             cond_result = f"{cond_result_name}_scalar"
             self.codegen_tensor_item(torch.bool, cond_result_name, cond_result)
         self.writeline(f"if (!{cond_result}) break;")
+        self.writeline(f"{executed_name} = true;")
 
         self.writeline(ExitSubgraphLine(self))
         self.writeline(EnterSubgraphLine(self, while_loop.body_subgraph.graph))
@@ -1098,6 +1101,7 @@ class CppWrapperCpuArrayRef(CppWrapperCpu):
         )
         self.writeline(ExitSubgraphLine(self))
         self.writeline("}")
+        self._codegen_while_loop_zero_trip_clone(executed_name, carried_output_names)
 
     def generate_c_shim_extern_kernel_call(
         self,
