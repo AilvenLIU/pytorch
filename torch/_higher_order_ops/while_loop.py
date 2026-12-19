@@ -852,8 +852,11 @@ class WhileLoopAutogradOp(torch.autograd.Function):
         ctx._fw_exclude_key_set = torch._C._dispatch_tls_local_exclude_set()
         if len(fw_outputs) <= 0:
             raise AssertionError("fw_outputs shouldn't be empty")
-        # Only the last of the output fw_outputs need to be returned
-        return tuple(ckp[-1] for ckp in fw_outputs)
+        # Only the last of the output fw_outputs need to be returned. Clone it
+        # so the returned tensor is not a view into the stacked output: that
+        # view's symbolic storage_offset depends on the unbacked loop_count and
+        # cannot be lifted when the output feeds another higher-order op.
+        return tuple(ckp[-1].clone() for ckp in fw_outputs)
 
     @staticmethod
     def backward(ctx, *grads):

@@ -1812,6 +1812,46 @@ class WhileLoopTests(TestCase):
             autograd=True,
         )
 
+    @requires_gpu
+    def test_while_loop_chained_autograd(self):
+        # A while_loop output with grad enabled is a view of the stacked loop
+        # output and carries a symbolic storage_offset. Feeding it as a carried
+        # input to a second while_loop must trace cleanly.
+        dev = GPU_TYPE
+        torch.manual_seed(0)
+        x = torch.randn(16, 16, device=dev, requires_grad=True)
+        w = torch.randn(16, 16, device=dev, requires_grad=True)
+        xr = x.detach().clone().requires_grad_()
+        wr = w.detach().clone().requires_grad_()
+
+        def f(xx, ww):
+            i0 = torch.zeros((), device=dev, dtype=torch.int64)
+
+            def c1(i, v):
+                return i < 2
+
+            def b1(i, v):
+                return i + 1, torch.tanh(v @ ww) * 0.5 + v
+
+            y = torch._higher_order_ops.while_loop(c1, b1, (i0, xx))[1]
+
+            def c2(i, v):
+                return i < 3
+
+            def b2(i, v):
+                return i + 1, torch.sin(v) * 0.7 + 0.2
+
+            return torch._higher_order_ops.while_loop(c2, b2, (i0, y))[1]
+
+        ref = f(xr, wr)
+        refg = torch.autograd.grad(ref.sum(), [xr, wr])
+        g = torch.compile(f, fullgraph=True)
+        out = g(x, w)
+        gr = torch.autograd.grad(out.sum(), [x, w])
+        torch.testing.assert_close(out.detach(), ref.detach(), atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(gr[0], refg[0], atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(gr[1], refg[1], atol=1e-4, rtol=1e-4)
+
 
 class AssociativeScanTests(TestCase):
     @requires_gpu
